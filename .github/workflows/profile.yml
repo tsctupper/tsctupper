@@ -82,6 +82,9 @@ jobs:
           python3 -I -B .github/scripts/test_check_readme.py
           python3 -I -B .github/scripts/check_readme.py
 
+      - name: Test JSX source coverage
+        run: python3 -I -S -B .github/scripts/test_jsx.py
+
       - name: Test Python requirements coverage
         run: python3 -I -S -B .github/scripts/test_requirements.py
 

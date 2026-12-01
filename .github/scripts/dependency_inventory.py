@@ -280,7 +280,7 @@ def source_candidate(path):
     )
 
 
-def js_module_references(source, *, include_operating=False, include_metadata=False):
+def js_module_references(source, *, jsx=False, include_operating=False, include_metadata=False):
     """Read module expressions, not text inside strings/comments/regex data.
 
     Small first-party lexical reader, not a complete JS/TS semantic parser. Dynamic
@@ -337,6 +337,155 @@ def js_module_references(source, *, include_operating=False, include_metadata=Fa
         issues.append("Unterminated JavaScript string")
         return "".join(parts), index
 
+    def skip_comment(index):
+        nonlocal pending_newline
+        if source.startswith("//", index):
+            end = source.find("\n", index + 2)
+            line_start = source.rfind("\n", 0, index) + 1
+            standalone = not source[line_start:index].strip()
+            comment_spans.append(
+                (
+                    line_start if standalone else index,
+                    (end + 1 if standalone else end) if end >= 0 else length,
+                    "",
+                )
+            )
+            pending_newline = pending_newline or end >= 0
+            return length if end < 0 else end + 1
+        else:
+            end = source.find("*/", index + 2)
+            if end < 0:
+                issues.append("Unterminated JavaScript comment")
+                return length
+            comment_spans.append(
+                (
+                    index,
+                    end + 2,
+                    "\n" * source[index : end + 2].count("\n")
+                    if "\n" in source[index : end + 2]
+                    else " ",
+                )
+            )
+            pending_newline = (
+                pending_newline
+                or "\n" in source[index : end + 2]
+                or "\r" in source[index : end + 2]
+            )
+            return end + 2
+
+    # In JSX files a matched element is an operand. Only its expression
+    # containers contain JavaScript. Keep all other bytes in the fingerprint.
+    tag_name = re.compile(r"[A-Za-z_$][A-Za-z0-9_$:.-]*")
+    attr_name = re.compile(r"[A-Za-z_$][A-Za-z0-9_$:-]*")
+    child_delimiter = re.compile(r"[<>{}]")
+    space = re.compile(r"\s*")
+    js_trivia = re.compile(r"(?:\s|//[^\r\n]*|/\*.*?\*/)*", re.S)
+    start_tag = re.compile(r"<(?:>|([A-Za-z_$][A-Za-z0-9_$:.-]*)(?=[\s/>]))")
+    type_parameter = re.compile(r"(?:,|=|extends\b)")
+
+    class UncertainJsx(Exception):
+        pass
+
+    def jsx_start(index):
+        opening = start_tag.match(source, index)
+        if not opening:
+            return False
+        if not opening[1]:
+            return True  # Fragment.
+        following = js_trivia.match(source, opening.end()).end()
+        # TSX generic arrows, constraints and generic call signatures can
+        # start where JSX operands are also legal. Keep those as JS/TS.
+        if opening[1] == "const" or type_parameter.match(source, following):
+            return False
+        if source.startswith(">", following):
+            after = js_trivia.match(source, following + 1).end()
+            if source.startswith("(", after):
+                return False
+        return True
+
+    def expression(index, depth):
+        emit("punct", "{")
+        end = code(index + 1, True, depth + 1)
+        if not end or source[end - 1] != "}":
+            raise UncertainJsx
+        emit("punct", "}")
+        return end
+
+    def jsx_element(index, depth):
+        if depth > 64:
+            raise UncertainJsx
+        start = index
+        index += 1
+        name = ""
+        if not source.startswith(">", index):
+            tag = tag_name.match(source, index)
+            if not tag:
+                raise UncertainJsx
+            name = tag[0]
+            index = tag.end()
+        segment = start
+        # Opening tag attributes are quoted JSX data, booleans or JS
+        # containers. Never guess over unfamiliar attribute/type syntax.
+        while name:
+            index = space.match(source, index).end()
+            if source.startswith(("//", "/*"), index):
+                emit("jsx", source[segment:index])
+                segment = index = skip_comment(index)
+                continue
+            if source.startswith("/>", index):
+                emit("jsx", source[segment : index + 2])
+                return index + 2
+            if source.startswith(">", index):
+                break
+            if source.startswith("{", index):
+                if not source.startswith("...", js_trivia.match(source, index + 1).end()):
+                    raise UncertainJsx
+                emit("jsx", source[segment:index])
+                segment = index = expression(index, depth)
+                continue
+            attribute = attr_name.match(source, index)
+            if not attribute:
+                raise UncertainJsx
+            index = space.match(source, attribute.end()).end()
+            if not source.startswith("=", index):
+                continue
+            index = space.match(source, index + 1).end()
+            if index < length and source[index] in ("'", '"'):
+                end = source.find(source[index], index + 1)
+                if end < 0:
+                    raise UncertainJsx
+                index = end + 1
+            elif source.startswith("{", index):
+                emit("jsx", source[segment:index])
+                segment = index = expression(index, depth)
+            else:
+                raise UncertainJsx
+        index += 1
+        emit("jsx", source[segment:index])
+        while index < length:
+            delimiter = child_delimiter.search(source, index)
+            if not delimiter:
+                raise UncertainJsx
+            if delimiter.start() > index:
+                emit("jsx", source[index : delimiter.start()])
+            index = delimiter.start()
+            if source.startswith("</", index):
+                end = index + 2 + len(name)
+                if not source.startswith(name, index + 2):
+                    raise UncertainJsx
+                end = space.match(source, end).end()
+                if not source.startswith(">", end):
+                    raise UncertainJsx
+                emit("jsx", source[index : end + 1])
+                return end + 1
+            if source[index] == "{":
+                index = expression(index, depth)
+            elif source[index] == "<":
+                index = jsx_element(index, depth + 1)
+            else:
+                raise UncertainJsx
+        raise UncertainJsx
+
     def code(index, interpolation=False, depth=0):
         nonlocal pending_newline
         if depth > 64:
@@ -352,40 +501,8 @@ def js_module_references(source, *, include_operating=False, include_metadata=Fa
                 pending_newline = pending_newline or char in "\r\n"
                 index += 1
                 continue
-            if source.startswith("//", index):
-                end = source.find("\n", index + 2)
-                line_start = source.rfind("\n", 0, index) + 1
-                standalone = not source[line_start:index].strip()
-                comment_spans.append(
-                    (
-                        line_start if standalone else index,
-                        (end + 1 if standalone else end) if end >= 0 else length,
-                        "",
-                    )
-                )
-                pending_newline = pending_newline or end >= 0
-                index = length if end < 0 else end + 1
-                continue
-            if source.startswith("/*", index):
-                end = source.find("*/", index + 2)
-                if end < 0:
-                    issues.append("Unterminated JavaScript comment")
-                    return length
-                comment_spans.append(
-                    (
-                        index,
-                        end + 2,
-                        "\n" * source[index : end + 2].count("\n")
-                        if "\n" in source[index : end + 2]
-                        else " ",
-                    )
-                )
-                pending_newline = (
-                    pending_newline
-                    or "\n" in source[index : end + 2]
-                    or "\r" in source[index : end + 2]
-                )
-                index = end + 2
+            if source.startswith(("//", "/*"), index):
+                index = skip_comment(index)
                 continue
             if char in "\"'":
                 value, index = quoted(index, char)
@@ -507,6 +624,26 @@ def js_module_references(source, *, include_operating=False, include_metadata=Fa
                     }
                 )
             )
+            if (
+                jsx
+                and char == "<"
+                and (
+                    regex_allowed
+                    or tokens[-2:] == [("identifier", "export"), ("identifier", "default")]
+                )
+                # A contextual identifier, postfix non-null assertion or
+                # completed type argument can be the left side of a comparison.
+                and previous
+                not in {
+                    ("identifier", "await"),
+                    ("identifier", "yield"),
+                    ("punct", "!"),
+                    ("punct", ">"),
+                }
+                and jsx_start(index)
+            ):
+                index = jsx_element(index, depth + 1)
+                continue
             if (
                 char == "<"
                 and index + 1 < length
@@ -677,7 +814,19 @@ def js_module_references(source, *, include_operating=False, include_metadata=Fa
             issues.append("Unterminated JavaScript template expression")
         return index
 
-    code(0)
+    try:
+        code(0)
+    except UncertainJsx:
+        # Unfamiliar or malformed syntax is a coverage gap. Re-read as ordinary
+        # JS so ambiguous markup cannot suppress a possible module expression.
+        tokens.clear()
+        token_newlines.clear()
+        comment_spans.clear()
+        issues.clear()
+        issues.append("Ambiguous JSX closing tag versus regex requires owner review")
+        pending_newline = False
+        jsx = False
+        code(0)
     refs = []
     tools = []
     for index, (kind, value) in enumerate(tokens):
@@ -1024,7 +1173,9 @@ def tool_configuration_role(path, manifests, identities, files):
         if other == path or not other.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")):
             continue
         try:
-            references, _issues = js_module_references(raw.decode("utf-8"))
+            references, _issues = js_module_references(
+                raw.decode("utf-8"), jsx=other.endswith((".jsx", ".tsx"))
+            )
         except (UnicodeError, AttributeError):
             return None
         for reference in references:
@@ -1557,7 +1708,7 @@ def inspect_files(
                 gap(path, "Python source import analysis unavailable")
         if suffix in {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"}:
             module_refs, lexical_issues, operating_calls, metadata = js_module_references(
-                value, include_operating=True, include_metadata=True
+                value, jsx=suffix in {".jsx", ".tsx"}, include_operating=True, include_metadata=True
             )
             javascript_code_fingerprints[path] = metadata
             for tool in operating_calls:
