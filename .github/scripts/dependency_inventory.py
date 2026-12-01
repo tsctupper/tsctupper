@@ -766,9 +766,9 @@ def parse_hashed_requirements(value):
             r"^([A-Za-z0-9][A-Za-z0-9_.-]*)==([A-Za-z0-9][A-Za-z0-9.+!-]*) \\\n", value, re.M
         )
     )
-    if not headers:
+    if value and not headers:
         return None
-    prefix = value[: headers[0].start()]
+    prefix = value[: headers[0].start()] if headers else ""
     if any(line.strip() and not line.startswith("#") for line in prefix.splitlines()):
         return None
     groups = []
@@ -2262,7 +2262,11 @@ def compare(baseline, current, reviewed_npm_pin=None):
         retained = {g["name"]: g for g in before["groups"]}
         if (
             after
-            and before["prefix_sha256"] == after["prefix_sha256"]
+            # A tracked zero-byte lock explicitly declares an empty input set.
+            and (
+                before["prefix_sha256"] == after["prefix_sha256"]
+                or new_hash.get(path) == digest(b"")
+            )
             and all(g == retained.get(g["name"]) for g in after["groups"])
             and [
                 g["name"]
