@@ -1,4 +1,4 @@
-"""Verify one externally reviewed root npm lock security update between Git commits."""
+"""Verify an externally reviewed root npm lock security update between Git commits."""
 
 import argparse
 import base64
@@ -65,7 +65,7 @@ def valid_integrity(value):
     return len(decoded) == 64 and base64.b64encode(decoded).decode("ascii") == encoded
 
 
-def check_approval(approval):
+def check_single_approval(approval):
     require(approval.keys() == APPROVAL_FIELDS, "Unrecognized approval fields.")
     require(
         type(approval["version"]) is int and approval["version"] == 1,
@@ -112,6 +112,39 @@ def check_approval(approval):
         approval["before"]["integrity"] != approval["after"]["integrity"],
         "The old and new tarballs must have distinct integrity digests.",
     )
+
+
+def check_approval(approval):
+    """Return validated single-location pins, retaining strict legacy receipt support."""
+    require(isinstance(approval, dict), "Expected an approval object.")
+    if type(approval.get("version")) is int and approval["version"] == 1:
+        check_single_approval(approval)
+        return [approval]
+    require(
+        type(approval.get("version")) is int and approval["version"] == 2,
+        "Unsupported approval version.",
+    )
+    require(
+        approval.keys() == {"version", "advisory", "package", "changes",
+                            "before_lock_sha256", "after_lock_sha256"},
+        "Unrecognized multi-location approval fields.",
+    )
+    changes = approval["changes"]
+    require(isinstance(changes, list) and 2 <= len(changes) <= 64,
+            "Expected 2 to 64 individually reviewed lock locations.")
+    pins = []
+    seen = set()
+    for change in changes:
+        require(isinstance(change, dict) and change.keys() == {"location", "before", "after"},
+                "Unrecognized reviewed location fields.")
+        pin = {"version": 1, "advisory": approval["advisory"], "package": approval["package"],
+               "before_lock_sha256": approval["before_lock_sha256"],
+               "after_lock_sha256": approval["after_lock_sha256"], **change}
+        check_single_approval(pin)
+        require(pin["location"] not in seen, "Duplicate reviewed lock location.")
+        seen.add(pin["location"])
+        pins.append(pin)
+    return pins
 
 
 def git(repo, *args, input_bytes=None, extra_env=None):
@@ -190,7 +223,7 @@ def verify_transition(repo, base, candidate, approval_path):
         "Approval must be supplied outside the candidate checkout.",
     )
     approval = read_json(approval_path.read_bytes())
-    check_approval(approval)
+    pins = check_approval(approval)
     base_tree = root_tree(repo, base)
     candidate_tree = root_tree(repo, candidate)
     manifest = base_tree.get(MANIFEST, b"")
@@ -212,8 +245,9 @@ def verify_transition(repo, base, candidate, approval_path):
     )
     before = read_json(before_bytes)
     after = read_json(after_bytes)
-    package_record(before, approval, "before")
-    package_record(after, approval, "after").update(approval["before"])
+    for pin in pins:
+        package_record(before, pin, "before")
+        package_record(after, pin, "after").update(pin["before"])
     canonical = {"sort_keys": True, "separators": (",", ":"), "allow_nan": False}
     require(
         json.dumps(before, **canonical) == json.dumps(after, **canonical),

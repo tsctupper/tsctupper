@@ -2343,22 +2343,26 @@ def compare(baseline, current, reviewed_npm_pin=None):
         if old[k].get("version_or_ref") != new[k].get("version_or_ref")
     ]
     if reviewed_npm_pin is not None:
-        npm_lock_path = "package-lock.json:" + reviewed_npm_pin["location"]
-        matching = [
-            item
-            for item in changed
-            if all(
-                item[side]["ecosystem"] == "npm"
-                and item[side]["kind"] == "locked_installation"
-                and item[side]["path"] == npm_lock_path
-                and item[side]["name"] == reviewed_npm_pin["package"]
-                and item[side]["version_or_ref"] == reviewed_npm_pin[side]["version"]
-                for side in ("before", "after")
-            )
-        ]
-        if len(matching) != 1:
-            raise ValueError("Expected exactly one measured reviewed npm security pin change.")
-        changed.remove(matching[0])
+        pins = ([{"package": reviewed_npm_pin["package"], **change}
+                 for change in reviewed_npm_pin["changes"]]
+                if reviewed_npm_pin.get("version") == 2 else [reviewed_npm_pin])
+        for pin in pins:
+            npm_lock_path = "package-lock.json:" + pin["location"]
+            matching = [
+                item
+                for item in changed
+                if all(
+                    item[side]["ecosystem"] == "npm"
+                    and item[side]["kind"] == "locked_installation"
+                    and item[side]["path"] == npm_lock_path
+                    and item[side]["name"] == pin["package"]
+                    and item[side]["version_or_ref"] == pin[side]["version"]
+                    for side in ("before", "after")
+                )
+            ]
+            if len(matching) != 1:
+                raise ValueError("Expected exactly one measured reviewed npm security pin change per location.")
+            changed.remove(matching[0])
     old_hash = {f["path"]: f["sha256"] for f in baseline.get("source_fingerprints", [])}
     new_hash = {f["path"]: f["sha256"] for f in current.get("source_fingerprints", [])}
     reuse = []
