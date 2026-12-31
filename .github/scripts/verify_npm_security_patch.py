@@ -1,4 +1,4 @@
-"""Verify one externally reviewed root npm lock security update between Git commits."""
+"""Verify an externally reviewed root npm lock security update between Git commits."""
 
 import argparse
 import base64
@@ -65,7 +65,7 @@ def valid_integrity(value):
     return len(decoded) == 64 and base64.b64encode(decoded).decode("ascii") == encoded
 
 
-def check_approval(approval):
+def check_single_approval(approval):
     require(approval.keys() == APPROVAL_FIELDS, "Unrecognized approval fields.")
     require(
         type(approval["version"]) is int and approval["version"] == 1,
@@ -112,6 +112,99 @@ def check_approval(approval):
         approval["before"]["integrity"] != approval["after"]["integrity"],
         "The old and new tarballs must have distinct integrity digests.",
     )
+
+
+def check_approval(approval):
+    """Return validated single-location pins, retaining strict legacy receipt support."""
+    require(isinstance(approval, dict), "Expected an approval object.")
+    if type(approval.get("version")) is int and approval["version"] == 1:
+        check_single_approval(approval)
+        return [approval]
+    if type(approval.get("version")) is int and approval["version"] == 3:
+        return check_bundle_approval(approval)
+    require(
+        type(approval.get("version")) is int and approval["version"] == 2,
+        "Unsupported approval version.",
+    )
+    require(
+        approval.keys() == {"version", "advisory", "package", "changes",
+                            "before_lock_sha256", "after_lock_sha256"},
+        "Unrecognized multi-location approval fields.",
+    )
+    changes = approval["changes"]
+    require(isinstance(changes, list) and 2 <= len(changes) <= 64,
+            "Expected 2 to 64 individually reviewed lock locations.")
+    pins = []
+    seen = set()
+    for change in changes:
+        require(isinstance(change, dict) and change.keys() == {"location", "before", "after"},
+                "Unrecognized reviewed location fields.")
+        pin = {"version": 1, "advisory": approval["advisory"], "package": approval["package"],
+               "before_lock_sha256": approval["before_lock_sha256"],
+               "after_lock_sha256": approval["after_lock_sha256"], **change}
+        check_single_approval(pin)
+        require(pin["location"] not in seen, "Duplicate reviewed lock location.")
+        seen.add(pin["location"])
+        pins.append(pin)
+    return pins
+
+
+
+def check_bundle_approval(approval):
+    """Exact security maintenance pins and explicitly reviewed existing-edge range changes."""
+    require(approval.keys() == {"version", "changes", "before_lock_sha256", "after_lock_sha256"},
+            "Unrecognized security bundle fields.")
+    changes = approval["changes"]
+    require(isinstance(changes, list) and 2 <= len(changes) <= 64,
+            "Expected 2 to 64 individually reviewed lock locations.")
+    pins, seen = [], set()
+    for change in changes:
+        fields = {"advisory", "package", "location", "before", "after"}
+        require(isinstance(change, dict) and change.keys() in
+                (fields, fields | {"dependency_ranges"}),
+                "Unrecognized security bundle location fields.")
+        pin = {"version": 1, "before_lock_sha256": approval["before_lock_sha256"],
+               "after_lock_sha256": approval["after_lock_sha256"],
+               **{key: change[key] for key in fields}}
+        check_single_approval(pin)
+        require(pin["location"] not in seen, "Duplicate reviewed lock location.")
+        seen.add(pin["location"])
+        if "dependency_ranges" in change:
+            ranges = change["dependency_ranges"]
+            require(isinstance(ranges, dict) and ranges.keys() == {"before", "after"},
+                    "Expected reviewed before/after dependency ranges.")
+            require(all(isinstance(ranges[side], dict) for side in ("before", "after")),
+                    "Expected complete reviewed dependency maps.")
+            require(ranges["before"].keys() == ranges["after"].keys()
+                    and ranges["before"] != ranges["after"],
+                    "Dependency names must stay unchanged and ranges must actually change.")
+            require(all(pattern(PACKAGE, name) and isinstance(value, str) and value
+                        and len(value) <= 256 and all(c.isascii() and c.isprintable() for c in value)
+                        for side in ("before", "after") for name, value in ranges[side].items()),
+                    "Invalid reviewed dependency range.")
+            pin["dependency_ranges"] = ranges
+        pins.append(pin)
+    return pins
+
+
+def caret_minimum(value):
+    match = pattern(r"\^([1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", value)
+    require(match, "Reviewed dependency range must be a stable positive-major caret minimum.")
+    return tuple(map(int, match.groups()))
+
+
+def existing_resolution(packages, location, name):
+    """Find the nearest existing npm installation for a normal dependency."""
+    parts = location.split("/node_modules/")
+    for count in range(len(parts), 0, -1):
+        directory = "/node_modules/".join(parts[:count])
+        candidate = directory + "/node_modules/" + name
+        if candidate in packages:
+            return candidate
+    root = "node_modules/" + name
+    require(root in packages, "Reviewed dependency range has no existing installation.")
+    return root
+
 
 
 def git(repo, *args, input_bytes=None, extra_env=None):
@@ -190,7 +283,7 @@ def verify_transition(repo, base, candidate, approval_path):
         "Approval must be supplied outside the candidate checkout.",
     )
     approval = read_json(approval_path.read_bytes())
-    check_approval(approval)
+    pins = check_approval(approval)
     base_tree = root_tree(repo, base)
     candidate_tree = root_tree(repo, candidate)
     manifest = base_tree.get(MANIFEST, b"")
@@ -212,8 +305,36 @@ def verify_transition(repo, base, candidate, approval_path):
     )
     before = read_json(before_bytes)
     after = read_json(after_bytes)
-    package_record(before, approval, "before")
-    package_record(after, approval, "after").update(approval["before"])
+    reviewed = {pin["location"]: pin for pin in pins}
+    # Validate actual candidate ranges and child placements before restoring any pins.
+    for pin in pins:
+        old_record = package_record(before, pin, "before")
+        new_record = package_record(after, pin, "after")
+        if "dependency_ranges" in pin:
+            ranges = pin["dependency_ranges"]
+            require(old_record.get("dependencies") == ranges["before"]
+                    and new_record.get("dependencies") == ranges["after"],
+                    "The before/after dependency ranges do not match approval.")
+            for name in ranges["before"]:
+                if ranges["before"][name] != ranges["after"][name]:
+                    old_child = existing_resolution(before["packages"], pin["location"], name)
+                    new_child = existing_resolution(after["packages"], pin["location"], name)
+                    require(old_child == new_child and old_child in reviewed
+                            and reviewed[old_child]["package"] == name
+                            and reviewed[old_child]["advisory"] == pin["advisory"],
+                            "A changed range requires the same explicitly reviewed existing child placement.")
+                    minima = [caret_minimum(ranges[side][name]) for side in ("before", "after")]
+                    require(minima[0][0] == minima[1][0] and minima[0] < minima[1],
+                            "A reviewed caret minimum must rise within the same major.")
+                    for side, minimum in zip(("before", "after"), minima):
+                        version = tuple(map(int, reviewed[old_child][side]["version"].split(".")))
+                        require(version[0] == minimum[0] and version >= minimum,
+                                "The reviewed child version must satisfy each reviewed caret range.")
+    for pin in pins:
+        record = after["packages"][pin["location"]]
+        record.update(pin["before"])
+        if "dependency_ranges" in pin:
+            record["dependencies"] = pin["dependency_ranges"]["before"]
     canonical = {"sort_keys": True, "separators": (",", ":"), "allow_nan": False}
     require(
         json.dumps(before, **canonical) == json.dumps(after, **canonical),
