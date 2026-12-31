@@ -305,5 +305,51 @@ class SecurityPinTests(unittest.TestCase):
             self.assertTrue(any(entry["name"] == "vendor/action" for entry in result["additions"]))
 
 
+    def bundle_candidate(self):
+        self.after["packages"][LOCATION]["dependencies"] = {"example-child": "^2.0.1"}
+        self.after["packages"][CHILD].update(package_pin("example-child", "2.0.1"))
+        (self.repo / "package-lock.json").write_bytes(json_bytes(self.after))
+        advisory = "GHSA-2345-6789-cfgh"
+        receipt = {
+            "version": 3,
+            "changes": [
+                {"advisory": advisory, "package": PACKAGE, "location": LOCATION,
+                 "before": package_pin(PACKAGE, "1.0.0"), "after": package_pin(PACKAGE, "1.0.1"),
+                 "dependency_ranges": {"before": {"example-child": "^2.0.0"}, "after": {"example-child": "^2.0.1"}}},
+                {"advisory": advisory, "package": "example-child", "location": CHILD,
+                 "before": package_pin("example-child", "2.0.0"), "after": package_pin("example-child", "2.0.1")},
+            ],
+            "before_lock_sha256": sha256(json_bytes(self.before)).hexdigest(),
+            "after_lock_sha256": sha256(json_bytes(self.after)).hexdigest(),
+        }
+        self.approval.write_bytes(json_bytes(receipt))
+        return self.commit("Exact reviewed child pin and range"), receipt
+
+    def test_security_bundle_qualifies_exact_existing_edges(self):
+        candidate, receipt = self.bundle_candidate()
+        reviewed, _, _ = verify_transition(self.repo, self.base, candidate, self.approval)
+        self.assertEqual(reviewed, receipt)
+        normalized = normalized_commit(self.repo, self.base, candidate, self.approval)
+        self.assertEqual(self.git("show", normalized + ":package-lock.json"), json_bytes(self.before))
+        self.assertEqual(self.compare(normalized)[0], 0)
+        code, result = self.compare(candidate, approval=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["changed_pins"], [])
+
+    def test_security_bundle_rejects_widened_scope(self):
+        candidate, receipt = self.bundle_candidate()
+        for modify, pattern in (
+            (lambda r: r["changes"][0]["dependency_ranges"]["after"].update({"unknown-child": "^1"}), "Dependency names"),
+            (lambda r: r["changes"][0]["dependency_ranges"]["after"].update({"example-child": "^3"}), "ranges do not match"),
+            (lambda r: r["changes"][1].update({"advisory": "GHSA-2345-6789-jmpq"}), "same explicitly reviewed"),
+            (lambda r: r["changes"][0].pop("dependency_ranges"), "Another lock field"),
+            (lambda r: r["changes"].append(r["changes"][0]), "Duplicate reviewed"),
+        ):
+            mutated = deepcopy(receipt)
+            modify(mutated)
+            self.approval.write_bytes(json_bytes(mutated))
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(ValueError, pattern):
+                verify_transition(self.repo, self.base, candidate, self.approval)
+
 if __name__ == "__main__":
     unittest.main()

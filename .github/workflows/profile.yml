@@ -90,3 +90,6 @@ jobs:
 
       - name: Test reviewed npm security lock changes
         run: python3 -I -S -B .github/scripts/test_verify_npm_security_patch.py
+
+      - name: Test reviewed native Wedding toolchain transition
+        run: python3 -I -S -B .github/scripts/test_verify_wedding_ci_toolchain.py

@@ -2343,9 +2343,13 @@ def compare(baseline, current, reviewed_npm_pin=None):
         if old[k].get("version_or_ref") != new[k].get("version_or_ref")
     ]
     if reviewed_npm_pin is not None:
-        pins = ([{"package": reviewed_npm_pin["package"], **change}
-                 for change in reviewed_npm_pin["changes"]]
-                if reviewed_npm_pin.get("version") == 2 else [reviewed_npm_pin])
+        if reviewed_npm_pin.get("version") == 3:
+            pins = reviewed_npm_pin["changes"]
+        elif reviewed_npm_pin.get("version") == 2:
+            pins = [{"package": reviewed_npm_pin["package"], **change}
+                    for change in reviewed_npm_pin["changes"]]
+        else:
+            pins = [reviewed_npm_pin]
         for pin in pins:
             npm_lock_path = "package-lock.json:" + pin["location"]
             matching = [
